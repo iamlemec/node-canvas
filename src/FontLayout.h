@@ -3,6 +3,8 @@
 #pragma once
 
 #include <vector>
+#include <functional>
+#include <cairo.h>
 #include <hb.h>
 #include <hb-ot.h>
 
@@ -91,4 +93,23 @@ layoutText(
   size_t textLength,
   canvas_state_t* state,
   InstanceData* data
+);
+
+using GlyphBatchFn = std::function<void(cairo_glyph_t* glyphs, size_t count)>;
+
+/*
+ * Walks the glyph runs of a layout with the pen starting at baseline origin
+ * (x, y) in the user space of `cr`. For each run the matching cairo font face
+ * and `fontSize` are set on `cr`, then `fn` is invoked with batches of
+ * positioned glyphs ready for cairo_show_glyphs/cairo_glyph_path.
+ */
+void
+forEachGlyphBatch(
+  cairo_t* cr,
+  FT_Library ft,
+  const TextLayout& layout,
+  double x,
+  double y,
+  double fontSize,
+  const GlyphBatchFn& fn
 );

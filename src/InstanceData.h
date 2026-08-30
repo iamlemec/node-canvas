@@ -15,6 +15,14 @@ using PlatformFontManager = FontManagerMacos;
 using PlatformFontManager = FontManagerLinux;
 #endif
 
+// Declared (but not defined) by lunasvg: the pointer it hands back to the
+// callbacks that render text in SVGs. See loadSVGFromBuffer in Image.cc.
+namespace lunasvg { struct GraphicsClosure; }
+struct InstanceData;
+struct lunasvg::GraphicsClosure {
+  InstanceData* instance;
+};
+
 struct InstanceData {
   Napi::FunctionReference CanvasCtor;
   Napi::FunctionReference CanvasGradientCtor;
@@ -29,6 +37,7 @@ struct InstanceData {
   FontFaceSet* cppFontSet;
   FT_Library ft;
   PlatformFontManager fontManager;
+  lunasvg::GraphicsClosure svgClosure{this};
 
   InstanceData() {
     FT_Init_FreeType(&ft);

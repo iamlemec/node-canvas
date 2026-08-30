@@ -2,6 +2,7 @@
 
 #include "Image.h"
 #include "InstanceData.h"
+#include "FontLayout.h"
 
 #include "bmp/BMPParser.h"
 #include "Canvas.h"
@@ -1229,6 +1230,141 @@ ImageSurface::rotatePixels(uint8_t* pixels, int width, int height, int channels,
 }
 
 /*
+ * SVG text support.
+ *
+ * lunasvg doesn't shape or rasterize text itself; it asks us to resolve font
+ * families and to measure/paint runs of text. A lunasvg FontFace wraps the
+ * FontProperties that the regular canvas text pipeline (layoutText) needs, so
+ * SVG <text> gets the same HarfBuzz shaping, bidi, per-script font fallback
+ * and registered FontFaces as ctx.fillText().
+ */
+
+// Declared (but not defined) by lunasvg; the host decides what a face holds.
+struct lunasvg::FontFaceData {
+  FontProperties properties;
+};
+
+namespace {
+
+void
+svgFontFaceDestroy(lunasvg::FontFaceData* data) {
+  delete data;
+}
+
+std::vector<char16_t>
+utf32ToUtf16(std::u32string_view text) {
+  std::vector<char16_t> out;
+  out.reserve(text.size());
+  for (char32_t c : text) {
+    if (c >= 0x10000 && c <= 0x10FFFF) {
+      c -= 0x10000;
+      out.push_back(static_cast<char16_t>(0xD800 + (c >> 10)));
+      out.push_back(static_cast<char16_t>(0xDC00 + (c & 0x3FF)));
+    } else if ((c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF) {
+      out.push_back(u'\uFFFD');
+    } else {
+      out.push_back(static_cast<char16_t>(c));
+    }
+  }
+  return out;
+}
+
+TextLayout
+svgLayoutText(
+  InstanceData* data,
+  const lunasvg::Font& font,
+  std::u32string_view text,
+  std::vector<char16_t>& buffer
+) {
+  canvas_state_t state;
+  state.fontProperties = font.face().get()->properties;
+  state.fontProperties.size = font.size();
+  buffer = utf32ToUtf16(text);
+  return layoutText(buffer.data(), buffer.size(), &state, data);
+}
+
+lunasvg::FontFace
+svgRetrieveFont(lunasvg::GraphicsClosure* closure, const std::string& family, bool bold, bool italic) {
+  InstanceData* data = closure->instance;
+  auto faceData = std::make_unique<lunasvg::FontFaceData>();
+  FontProperties& properties = faceData->properties;
+  properties.weight = bold ? 700 : 400;
+  properties.style = italic ? FontStyle::Italic : FontStyle::Normal;
+
+  std::vector<std::string> fallbacks;
+  if (family.empty()) {
+    // lunasvg asks for "" when no font-family was given or none of the listed
+    // families resolved. Browsers use the UA default (serif) for SVG text.
+    properties.families = {"serif", "sans-serif"};
+    data->fontManager.populateFallbackFonts(fallbacks, SCRIPT_LATIN);
+  } else {
+    properties.families = {family};
+  }
+
+  std::vector<FontDescriptor*> matches = data->fontManager.query(
+    properties,
+    data->cppFontSet,
+    fallbacks
+  );
+
+  FontDescriptor* match = nullptr;
+  for (FontDescriptor* candidate : matches) {
+    candidate->load();
+    if (candidate->hbfont) {
+      match = candidate;
+      break;
+    }
+  }
+
+  if (!match) return lunasvg::FontFace();
+
+  lunasvg::FontFace face(faceData.release(), svgFontFaceDestroy);
+
+  // hbfont is scaled to 1000 upem (see FontDescriptor::loadHbFont), which is
+  // the unit lunasvg expects for these.
+  hb_font_t* hbfont = match->hbfont.get();
+  hb_position_t position;
+  hb_ot_metrics_get_position_with_fallback(hbfont, HB_OT_METRICS_TAG_HORIZONTAL_ASCENDER, &position);
+  face.m_ascent = position;
+  hb_ot_metrics_get_position_with_fallback(hbfont, HB_OT_METRICS_TAG_HORIZONTAL_DESCENDER, &position);
+  face.m_descent = position;
+  hb_ot_metrics_get_position_with_fallback(hbfont, HB_OT_METRICS_TAG_HORIZONTAL_LINE_GAP, &position);
+  face.m_lineGap = position;
+  hb_ot_metrics_get_position_with_fallback(hbfont, HB_OT_METRICS_TAG_X_HEIGHT, &position);
+  face.m_xHeight = position;
+
+  return face;
+}
+
+float
+svgMeasureText(lunasvg::GraphicsClosure* closure, std::u32string_view text, const lunasvg::Font& font) {
+  std::vector<char16_t> buffer;
+  TextLayout layout = svgLayoutText(closure->instance, font, text, buffer);
+  return layout.width;
+}
+
+// strokeWidth < 0 means fill
+void
+svgPaintText(lunasvg::GraphicsClosure* closure, cairo_t* cr, std::u32string_view text, const lunasvg::Font& font, float x, float y, float strokeWidth) {
+  InstanceData* data = closure->instance;
+  std::vector<char16_t> buffer;
+  TextLayout layout = svgLayoutText(data, font, text, buffer);
+  cairo_new_path(cr);
+  forEachGlyphBatch(cr, data->ft, layout, x, y, font.size(), [cr](cairo_glyph_t* glyphs, size_t count) {
+    cairo_glyph_path(cr, glyphs, count);
+  });
+  if (strokeWidth < 0) {
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+    cairo_fill(cr);
+  } else {
+    cairo_set_line_width(cr, strokeWidth);
+    cairo_stroke(cr);
+  }
+}
+
+} // namespace
+
+/*
  * Load SVG from buffer
  */
 
@@ -1241,6 +1377,16 @@ ImageSurface::loadSVGFromBuffer(uint8_t *buf, unsigned len) {
       bitmap.loadFromBuffer((uint8_t*)data, length);
       return bitmap.transferSurface();
   });
+
+  // Text needs the font manager, which lives in the addon's instance data.
+  // ImageSurfaces created to decode images nested inside an SVG have no env,
+  // so text in a nested SVG is not rendered.
+  if (env) {
+    callbacks.setClosure(&env->GetInstanceData<InstanceData>()->svgClosure);
+    callbacks.setRetrieverFn(svgRetrieveFont);
+    callbacks.setMeasurerFn(svgMeasureText);
+    callbacks.setPainterFn(svgPaintText);
+  }
 
   svgdoc = lunasvg::Document::loadFromData((char*)buf, len, callbacks);
 

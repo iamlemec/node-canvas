@@ -13,7 +13,7 @@ const os = require('os')
 const { Blob } = require('node:buffer')
 const { URL } = require('node:url')
 
-const { createCanvas, loadImage, rsvgVersion, Image } = require('../')
+const { createCanvas, loadImage, rsvgVersion, Image, FontFace, fonts } = require('../')
 
 
 const pngCheckers = path.join(__dirname, '/fixtures/checkers.png')
@@ -378,6 +378,46 @@ describe('Image', function () {
     const img = await loadImage(Buffer.from(svg))
     assert.equal(img.width, 1)
     assert.equal(img.height, 1)
+  })
+
+  describe('SVG text', function () {
+    const arimo = new FontFace('Arimo', path.join(__dirname, '/fixtures/Arimo-Regular.ttf'))
+
+    before(function () {
+      fonts.add(arimo)
+    })
+
+    after(function () {
+      fonts.delete(arimo)
+    })
+
+    async function isNotEmpty(svg, width, height) {
+      const img = await loadImage(Buffer.from(svg))
+      const canvas = createCanvas(width, height)
+      const ctx = canvas.getContext('2d')
+      ctx.drawImage(img, 0, 0)
+      const { data } = ctx.getImageData(0, 0, width, height)
+      for (let i = 0; i < data.length; i++) {
+        if (data[i] !== 0) return true
+      }
+      return false
+    }
+
+    it('renders <text> with a registered font', async function () {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+        <text x="10" y="60" font-family="Arimo" font-size="40">Hello</text>
+      </svg>`
+      const notEmpty = await isNotEmpty(svg, 200, 100)
+      assert.ok(notEmpty, `expected text pixels, got empty image`)
+    })
+
+    it('renders <text> with a system font', async function () {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+        <text x="10" y="60" font-family="sans-serif" font-size="40">Hello</text>
+      </svg>`
+      const notEmpty = await isNotEmpty(svg, 200, 100)
+      assert.ok(notEmpty, `expected text pixels, got empty image`)
+    })
   })
 
   describe('supports BMP', function () {

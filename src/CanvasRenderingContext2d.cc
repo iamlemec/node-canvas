@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cairo-pdf.h>
-#include <cairo-ft.h>
 #include "Canvas.h"
 #include "CanvasGradient.h"
 #include "CanvasPattern.h"
@@ -23,7 +22,6 @@
 #include <string>
 #include "Util.h"
 #include <vector>
-#include <freetype/freetype.h>
 
 /*
  * Rectangle arg assertions.
@@ -2439,9 +2437,6 @@ Context2d::paintText(const Napi::CallbackInfo& info, bool stroke) {
 
   InstanceData* data = env.GetInstanceData<InstanceData>();
 
-  constexpr size_t CR_GLYPH_BUF_SIZE = 1024;
-  cairo_glyph_t glyphs[CR_GLYPH_BUF_SIZE];
-
   TextLayout layout = layoutText(textBuffer, textLength, state, data);
   double x = args[0] - layout.anchorX;
   double y = args[1] + layout.anchorY;
@@ -2453,69 +2448,18 @@ Context2d::paintText(const Napi::CallbackInfo& info, bool stroke) {
     cairo_scale(context(), scaled_by, 1);
   }
 
-  for (GlyphRun& run : layout.runs) {
-    double fontSize = state->fontProperties.size;
-    double toPx = fontSize / 1000;
-
-    FT_Face ftface;
-    FT_Error newFaceResult = FT_New_Memory_Face(
-      data->ft,
-      reinterpret_cast<const FT_Byte *>(run.face->data.get()),
-      run.face->data_len,
-      run.face->index,
-      &ftface
-    );
-
-    if (newFaceResult != 0) continue;
-
-    cairo_font_face_t* crface = cairo_ft_font_face_create_for_ft_face(ftface, 0);
-
-    static const cairo_user_data_key_t key{0};
-    cairo_status_t setDataResult = cairo_font_face_set_user_data(
-      crface,
-      &key,
-      ftface,
-      (cairo_destroy_func_t) FT_Done_Face
-    );
-
-    if (setDataResult) {
-      cairo_font_face_destroy(crface);
-      FT_Done_Face (ftface);
-      continue;
+  double fontSize = state->fontProperties.size;
+  forEachGlyphBatch(context(), data->ft, layout, x, y, fontSize, [&](cairo_glyph_t* glyphs, size_t count) {
+    savePath();
+    if (state->textDrawingMode == TEXT_DRAW_GLYPHS) {
+      if (stroke) { this->stroke(); } else { this->fill(); }
+      setTextPath(glyphs, count);
+    } else if (state->textDrawingMode == TEXT_DRAW_PATHS) {
+      setTextPath(glyphs, count);
+      if (stroke) { this->stroke(); } else { this->fill(); }
     }
-
-    cairo_set_font_face(context(), crface);
-    cairo_set_font_size(context(), fontSize);
-
-    size_t hbGlyphIndex = 0;
-    while (hbGlyphIndex < run.glyphs.size()) {
-      size_t crGlyphIndex = 0;
-
-      while (crGlyphIndex < CR_GLYPH_BUF_SIZE && hbGlyphIndex < run.glyphs.size()) {
-        glyphs[crGlyphIndex].index = run.glyphs[hbGlyphIndex].id;
-        glyphs[crGlyphIndex].x = x + run.glyphs[hbGlyphIndex].x_offset * toPx;
-        glyphs[crGlyphIndex].y = y + run.glyphs[hbGlyphIndex].y_offset * toPx;
-        x += run.glyphs[hbGlyphIndex].x_advance * toPx;
-        y += run.glyphs[hbGlyphIndex].y_advance * toPx;
-
-        hbGlyphIndex += 1;
-        crGlyphIndex += 1;
-      }
-
-      savePath();
-      if (state->textDrawingMode == TEXT_DRAW_GLYPHS) {
-        if (stroke) { this->stroke(); } else { this->fill(); }
-        setTextPath(glyphs, crGlyphIndex);
-      } else if (state->textDrawingMode == TEXT_DRAW_PATHS) {
-        setTextPath(glyphs, crGlyphIndex);
-        if (stroke) { this->stroke(); } else { this->fill(); }
-      }
-      restorePath();
-    }
-
-    cairo_set_font_face(context(), nullptr);
-    cairo_font_face_destroy(crface);
-  }
+    restorePath();
+  });
 
   if (argsNum == 3) {
     cairo_restore(context());

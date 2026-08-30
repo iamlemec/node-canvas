@@ -1,6 +1,7 @@
 // Copyright (c) 2024 Caleb Hearon <caleb@chearon.net>
 
 #include <algorithm>
+#include <cairo-ft.h>
 
 #include "FontLayout.h"
 #include "Util.h"
@@ -567,4 +568,72 @@ layoutText(
   }
 
   return layout;
+}
+
+void
+forEachGlyphBatch(
+  cairo_t* cr,
+  FT_Library ft,
+  const TextLayout& layout,
+  double x,
+  double y,
+  double fontSize,
+  const GlyphBatchFn& fn
+) {
+  constexpr size_t CR_GLYPH_BUF_SIZE = 1024;
+  cairo_glyph_t glyphs[CR_GLYPH_BUF_SIZE];
+  double toPx = fontSize / 1000;
+
+  for (const GlyphRun& run : layout.runs) {
+    FT_Face ftface;
+    FT_Error newFaceResult = FT_New_Memory_Face(
+      ft,
+      reinterpret_cast<const FT_Byte *>(run.face->data.get()),
+      run.face->data_len,
+      run.face->index,
+      &ftface
+    );
+
+    if (newFaceResult != 0) continue;
+
+    cairo_font_face_t* crface = cairo_ft_font_face_create_for_ft_face(ftface, 0);
+
+    static const cairo_user_data_key_t key{0};
+    cairo_status_t setDataResult = cairo_font_face_set_user_data(
+      crface,
+      &key,
+      ftface,
+      (cairo_destroy_func_t) FT_Done_Face
+    );
+
+    if (setDataResult) {
+      cairo_font_face_destroy(crface);
+      FT_Done_Face (ftface);
+      continue;
+    }
+
+    cairo_set_font_face(cr, crface);
+    cairo_set_font_size(cr, fontSize);
+
+    size_t hbGlyphIndex = 0;
+    while (hbGlyphIndex < run.glyphs.size()) {
+      size_t crGlyphIndex = 0;
+
+      while (crGlyphIndex < CR_GLYPH_BUF_SIZE && hbGlyphIndex < run.glyphs.size()) {
+        glyphs[crGlyphIndex].index = run.glyphs[hbGlyphIndex].id;
+        glyphs[crGlyphIndex].x = x + run.glyphs[hbGlyphIndex].x_offset * toPx;
+        glyphs[crGlyphIndex].y = y + run.glyphs[hbGlyphIndex].y_offset * toPx;
+        x += run.glyphs[hbGlyphIndex].x_advance * toPx;
+        y += run.glyphs[hbGlyphIndex].y_advance * toPx;
+
+        hbGlyphIndex += 1;
+        crGlyphIndex += 1;
+      }
+
+      fn(glyphs, crGlyphIndex);
+    }
+
+    cairo_set_font_face(cr, nullptr);
+    cairo_font_face_destroy(crface);
+  }
 }
